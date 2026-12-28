@@ -1,7 +1,7 @@
 {
   "name": "zec-smart-trader",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-28",
+  "compatibility_date": "2026-12-01",
   "durable_objects": {
     "bindings": [
       {
