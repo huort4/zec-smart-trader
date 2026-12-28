@@ -23,13 +23,13 @@ const num = (x) => {
 const pick = (...xs) => xs.find(x => x !== undefined && x !== null);
 
 // Returns true only when Telegram accepted the message.
-async function tg(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+async function tg(env, text, chatId = env.TELEGRAM_CHAT_ID) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
   try {
     const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: j({ chat_id: env.TELEGRAM_CHAT_ID, text, disable_web_page_preview: true })
+      body: j({ chat_id: chatId, text, disable_web_page_preview: true })
     });
     if (!r.ok) console.error("Telegram send failed:", r.status, (await r.text()).slice(0, 300));
     return r.ok;
@@ -37,6 +37,87 @@ async function tg(env, text) {
     console.error("Telegram send error:", e?.name); // never log the URL: it contains the token
     return false;
   }
+}
+
+// Best effort: delete a single message (used after saving an API key).
+async function tgDelete(env, chatId, messageId) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId || messageId === undefined || messageId === null) return false;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/deleteMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat_id: chatId, message_id: messageId })
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+// "typing" indicator; best effort, never throws.
+async function tgTyping(env, chatId) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendChatAction`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat_id: chatId, action: "typing" })
+    });
+  } catch {}
+}
+
+// Telegram rejects messages longer than 4096 characters.
+function splitText(text, max = 4000) {
+  const s = String(text ?? "");
+  if (s.length <= max) return [s];
+  const parts = [];
+  let rest = s;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
+    if (cut < max * 0.5) cut = max;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\s+/, "");
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+// Sends a possibly long reply as one or more Telegram messages.
+async function tgSendLong(env, chatId, text) {
+  for (const part of splitText(text)) {
+    const ok = await tg(env, part, chatId);
+    if (!ok) return false;
+  }
+  return true;
+}
+
+const CHAT_SYSTEM_PROMPT = [
+  "تو دستیار شخصی، گرم و صمیمی کایا در تلگرام هستی.",
+  "کوتاه، طبیعی و مفید جواب بده؛ از ایموجی کم و به‌جا استفاده کن.",
+  "به همان زبانی جواب بده که کایا می‌نویسد؛ پیش‌فرض فارسی است.",
+  "در سوال‌های معامله‌گری و بازار، کدنویسی و سوال‌های روزمره کمک کن.",
+  "هیچ‌وقت نگو که سفارش ثبت می‌کنی یا معامله انجام می‌دهی.",
+  "هیچ تضمینی برای سود یا نتیجه معاملات نده و ریسک را یادآوری کن.",
+  "اگر اطلاعات کافی نداری، صادقانه بگو."
+].join("\n");
+
+const AI_ERROR_TEXT = "⚠️ الان نمی‌توانم جواب بدهم. اتصال به سرویس هوش مصنوعی برقرار نشد یا کلیدش تنظیم نشده است. کمی بعد دوباره امتحان کن.";
+
+const DEFAULT_AI_BASE = "https://integrate.api.nvidia.com/v1";
+const DEFAULT_AI_MODEL = "meta/llama-3.3-70b-instruct";
+
+function completionsUrl(baseUrl) {
+  const b = String(baseUrl || "").trim().replace(/\/+$/, "");
+  return b.endsWith("/chat/completions") ? b : `${b}/chat/completions`;
+}
+
+// Never show a full key in Telegram, logs or history.
+function maskKey(key) {
+  const k = String(key || "");
+  if (!k) return "تنظیم نشده";
+  if (k.length <= 4) return "••••";
+  return `••••${k.slice(-4)}`;
 }
 
 function fmt(x) {
@@ -53,14 +134,19 @@ function ema(values, period) {
 function pct(a,b) { return b ? (a/b - 1) * 100 : 0; }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/health") {
       return Response.json({ ok: true, service: "zec-smart-trader", mode: "signals-only" });
     }
+    // Telegram webhook: no ?key= here, Telegram cannot send it.
+    if (path === "/telegram/webhook") {
+      if (request.method !== "POST") return new Response("Use POST", { status: 405 });
+      return telegramWebhook(request, env, ctx);
+    }
     if (!["/", "/start", "/status", "/test-telegram"].includes(path)) {
-      return new Response("Use /start, /status, /health or /test-telegram", { status: 404 });
+      return new Response("Use /start, /status, /health, /test-telegram or POST /telegram/webhook", { status: 404 });
     }
     // Optional protection: if the ADMIN_KEY secret is set, require ?key=...
     if (env.ADMIN_KEY && url.searchParams.get("key") !== env.ADMIN_KEY) {
@@ -77,6 +163,286 @@ export default {
     return stub.fetch(`https://monitor.internal${path === "/status" ? "/status" : "/start"}`);
   }
 };
+
+// --- Telegram two-way assistant -------------------------------------------------
+
+async function monitorStub(env) {
+  return env.MONITOR.get(env.MONITOR.idFromName("zec-mainnet-monitor"));
+}
+
+async function getHistory(stub, chatId) {
+  try {
+    const r = await stub.fetch(`https://monitor.internal/chat/history?chat=${encodeURIComponent(chatId)}`);
+    if (!r.ok) return [];
+    const body = await r.json();
+    return Array.isArray(body.messages) ? body.messages : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveHistory(stub, chatId, messages) {
+  try {
+    await stub.fetch("https://monitor.internal/chat/history", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat: chatId, messages: messages.slice(-20) })
+    });
+  } catch (e) {
+    console.error("save history:", e?.name);
+  }
+}
+
+async function clearHistory(stub, chatId) {
+  try {
+    await stub.fetch("https://monitor.internal/chat/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat: chatId })
+    });
+  } catch (e) {
+    console.error("clear history:", e?.name);
+  }
+}
+
+async function monitorStatus(env) {
+  try {
+    const stub = await monitorStub(env);
+    const r = await stub.fetch("https://monitor.internal/status");
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+// Saved DO config wins per field, then env AI_*, then NVIDIA_*, then defaults.
+async function getSavedAiConfig(stub) {
+  try {
+    const r = await stub.fetch("https://monitor.internal/ai/config");
+    if (!r.ok) return {};
+    const body = await r.json();
+    const c = body?.config;
+    return c && typeof c === "object" ? c : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveAiConfig(stub, patch) {
+  await stub.fetch("https://monitor.internal/ai/config", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: j(patch)
+  });
+}
+
+async function clearAiConfig(stub) {
+  await stub.fetch("https://monitor.internal/ai/config", { method: "DELETE" });
+}
+
+async function effectiveAiConfig(stub, env) {
+  const saved = await getSavedAiConfig(stub);
+  const baseUrl = saved.baseUrl || env.AI_BASE_URL || DEFAULT_AI_BASE;
+  const apiKey = saved.apiKey || env.AI_API_KEY || env.NVIDIA_API_KEY || "";
+  const model = saved.model || env.AI_MODEL || env.NVIDIA_MODEL || DEFAULT_AI_MODEL;
+  return { baseUrl: String(baseUrl).trim(), apiKey: String(apiKey).trim(), model: String(model).trim() };
+}
+
+// One provider call. Returns { ok, text, status }; never logs the key.
+async function callAi(cfg, messages, maxTokens = 900) {
+  try {
+    const r = await fetch(completionsUrl(cfg.baseUrl), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg.apiKey}`
+      },
+      body: j({ model: cfg.model, messages, temperature: 0.6, max_tokens: maxTokens })
+    });
+    if (!r.ok) {
+      console.error("AI HTTP", r.status, (await r.text()).slice(0, 200));
+      return { ok: false, status: r.status };
+    }
+    const body = await r.json();
+    const content = body?.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || !content.trim()) return { ok: false, status: r.status };
+    return { ok: true, status: r.status, text: content.trim() };
+  } catch (e) {
+    console.error("AI error:", e?.name);
+    return { ok: false, status: 0 };
+  }
+}
+
+async function aiReply(env, chatId, text) {
+  const stub = await monitorStub(env);
+  const cfg = await effectiveAiConfig(stub, env);
+  if (!cfg.apiKey) {
+    await tg(env, AI_ERROR_TEXT, chatId);
+    return;
+  }
+  const history = await getHistory(stub, chatId);
+  const res = await callAi(cfg, [
+    { role: "system", content: CHAT_SYSTEM_PROMPT },
+    ...history,
+    { role: "user", content: text }
+  ]);
+  if (!res.ok || !res.text) {
+    await tg(env, AI_ERROR_TEXT, chatId);
+    return;
+  }
+  const reply = res.text;
+  await tgSendLong(env, chatId, reply);
+  await saveHistory(stub, chatId, [
+    ...history,
+    { role: "user", content: text },
+    { role: "assistant", content: reply }
+  ]);
+}
+
+function statusText(st) {
+  if (!st) return "📊 وضعیت مانیتور در دسترس نیست. یک بار /start را در مرورگر باز کن.";
+  const price = Number.isFinite(st.last_price) ? fmt(st.last_price) : "—";
+  return [
+    "📊 وضعیت ZEC Monitor",
+    `اتصال: ${st.connected ? "برقرار ✅" : "قطع ❌"}`,
+    `بازار: ${st.market || "—"}${st.market_id !== null && st.market_id !== undefined ? ` (ID ${st.market_id})` : ""}`,
+    `قیمت آخر: ${price}`,
+    `تاریخ قیمت: ${st.history_seconds || 0} ثانیه`,
+    `دفتر سفارش آماده: ${st.order_book_ready ? "بله" : "نه"}`,
+    st.last_error ? `آخرین خطا: ${st.last_error}` : "خطایی ثبت نشده"
+  ].join("\n");
+}
+
+async function handleCommand(env, chatId, cmd, arg, messageId) {
+  const stub = await monitorStub(env);
+  const wantsAi = ["/ai", "/settings", "/apikey"].includes(cmd);
+  if (wantsAi) {
+    const cfg = await effectiveAiConfig(stub, env);
+    const saved = await getSavedAiConfig(stub);
+    const source = saved.apiKey || saved.baseUrl || saved.model ? "ذخیره‌شده در ربات" : "تنظیمات ورکر (env)";
+    await tg(env, [
+      "⚙️ تنظیمات هوش مصنوعی",
+      `Base URL: ${cfg.baseUrl}`,
+      `مدل: ${cfg.model}`,
+      `API key: ${maskKey(cfg.apiKey)}`,
+      `منبع: ${source}`,
+      "",
+      "دستورها:",
+      "/setbase <url> — تغییر Base URL (مثلاً https://www.freeai.com/api/v1)",
+      "/setkey <key> — ثبت یا تعویض API key",
+      "/setmodel <model> — تغییر مدل",
+      "/testai — آزمایش اتصال",
+      "/resetai — برگشت به تنظیمات ورکر",
+      "",
+      "/status — وضعیت مانیتور ZEC",
+      "/price — قیمت لحظه‌ای ZEC",
+      "/reset — پاک کردن تاریخچه چت"
+    ].join("\n"), chatId);
+    return;
+  }
+  if (cmd === "/setbase") {
+    if (!arg) return tg(env, "نحوه استفاده: /setbase https://www.freeai.com/api/v1", chatId);
+    if (!/^https?:\/\//i.test(arg)) return tg(env, "❌ آدرس باید با http:// یا https:// شروع شود.", chatId);
+    await saveAiConfig(stub, { baseUrl: arg });
+    return tg(env, `✅ Base URL ذخیره شد:\n${arg}`, chatId);
+  }
+  if (cmd === "/setkey" || cmd === "/setapi") {
+    if (!arg) return tg(env, "نحوه استفاده: /setkey <api-key>", chatId);
+    await saveAiConfig(stub, { apiKey: arg });
+    // Best effort: remove the message that contains the key.
+    await tgDelete(env, chatId, messageId);
+    return tg(env, `✅ API key ذخیره شد (${maskKey(arg)}). پیام حاوی کلید پاک شد.`, chatId);
+  }
+  if (cmd === "/setmodel") {
+    if (!arg) return tg(env, "نحوه استفاده: /setmodel meta/llama-3.3-70b-instruct", chatId);
+    await saveAiConfig(stub, { model: arg });
+    return tg(env, `✅ مدل ذخیره شد:\n${arg}`, chatId);
+  }
+  if (cmd === "/testai") {
+    const cfg = await effectiveAiConfig(stub, env);
+    if (!cfg.apiKey) return tg(env, "❌ هیچ API key تنظیم نشده. با /setkey آن را ثبت کن.", chatId);
+    const res = await callAi(cfg, [{ role: "user", content: "Reply with the single word: ok" }], 16);
+    if (res.ok) return tg(env, `✅ اتصال برقرار است.\nمدل: ${cfg.model}`, chatId);
+    const code = res.status ? `کد ${res.status}` : "خطاي شبکه";
+    return tg(env, `❌ اتصال برقرار نشد (${code}).\nBase URL و مدل را با /ai بررسی کن.`, chatId);
+  }
+  if (cmd === "/resetai") {
+    await clearAiConfig(stub);
+    return tg(env, "♻️ تنظیمات ذخیره‌شده پاک شد. حالا از تنظیمات ورکر (env) استفاده می‌شود.", chatId);
+  }
+  if (cmd === "/start" || cmd === "/help") {
+    await tg(env, [
+      "👋 سلام کایا! من دستیار تلگرامی ZEC Smart Trader هستم.",
+      "هر سوالی داشتی بنویس؛ درباره بازار، معامله، کد یا هر چیز روزمره جواب می‌دهم.",
+      "",
+      "دستورها:",
+      "/status — وضعیت مانیتور ZEC",
+      "/price — قیمت لحظه‌ای ZEC",
+      "/reset — پاک کردن تاریخچه چت",
+      "/ai — تنظیمات هوش مصنوعی و تعویض API",
+      "",
+      "سیگنال‌های ZEC مثل قبل خودکار ارسال می‌شوند. من سفارش ثبت نمی‌کنم و سود را تضمین نمی‌کنم."
+    ].join("\n"), chatId);
+    return;
+  }
+  if (cmd === "/status") {
+    await tg(env, statusText(await monitorStatus(env)), chatId);
+    return;
+  }
+  if (cmd === "/price") {
+    const st = await monitorStatus(env);
+    const p = st && Number.isFinite(st.last_price) ? `💰 قیمت ZEC: ${fmt(st.last_price)}` : "❌ قیمت ZEC الان در دسترس نیست.";
+    await tg(env, p, chatId);
+    return;
+  }
+  if (cmd === "/reset") {
+    await clearHistory(await monitorStub(env), chatId);
+    await tg(env, "🧹 تاریخچه چت پاک شد.", chatId);
+    return;
+  }
+  await tg(env, "دستور ناشناخته. برای راهنما /help را بزن.", chatId);
+}
+
+async function processMessage(env, chatId, text, messageId) {
+  try {
+    if (text.startsWith("/")) {
+      const parts = text.split(/\s+/);
+      const cmd = parts[0].split("@")[0].toLowerCase();
+      // Commands never enter chat history; key text stays out of the AI path.
+      const arg = parts.slice(1).join(" ").trim();
+      await handleCommand(env, chatId, cmd, arg, messageId);
+      return;
+    }
+    await tgTyping(env, chatId);
+    await aiReply(env, chatId, text);
+  } catch (e) {
+    console.error("processMessage:", e?.name, String(e?.message || e).slice(0, 200));
+  }
+}
+
+async function telegramWebhook(request, env, ctx) {
+  let update = null;
+  try {
+    update = await request.json();
+  } catch {
+    return new Response("ok");
+  }
+  if (env.TELEGRAM_WEBHOOK_SECRET &&
+      request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_WEBHOOK_SECRET) {
+    return new Response("ok");
+  }
+  const msg = update?.message || update?.edited_message;
+  const chatId = msg?.chat?.id;
+  if (!msg || chatId === undefined || chatId === null) return new Response("ok");
+  if (!env.TELEGRAM_CHAT_ID || String(chatId) !== String(env.TELEGRAM_CHAT_ID)) return new Response("ok");
+  const text = typeof msg.text === "string" ? msg.text.trim() : "";
+  if (!text) return new Response("ok");
+  const work = processMessage(env, String(chatId), text, msg.message_id);
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(work);
+  else await work;
+  return new Response("ok");
+}
 
 export class ZecMonitor {
   constructor(state, env) {
@@ -124,6 +490,55 @@ export class ZecMonitor {
         last_error: this.lastError,
         uptime_started_at: this.startedAt
       });
+    }
+    // Saved AI provider settings: { baseUrl, apiKey, model }.
+    if (path === "/ai/config" && request.method === "GET") {
+      const cfg = (await this.state.storage.get("aiConfig")) || {};
+      return Response.json({ config: cfg && typeof cfg === "object" ? cfg : {} });
+    }
+    if (path === "/ai/config" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch {}
+      const cur = (await this.state.storage.get("aiConfig")) || {};
+      const next = { ...cur };
+      for (const k of ["baseUrl", "apiKey", "model"]) {
+        const v = body?.[k];
+        if (typeof v === "string" && v.trim()) next[k] = v.trim();
+      }
+      await this.state.storage.put("aiConfig", next);
+      return Response.json({ ok: true, fields: Object.keys(next) });
+    }
+    if (path === "/ai/config" && request.method === "DELETE") {
+      await this.state.storage.delete("aiConfig");
+      return Response.json({ ok: true });
+    }
+    // Per-chat assistant history, kept in this object's SQLite storage.
+    if (path === "/chat/history" && request.method === "GET") {
+      const chat = new URL(request.url).searchParams.get("chat") || "";
+      if (!chat) return Response.json({ messages: [] });
+      const messages = (await this.state.storage.get(`chat:${chat}`)) || [];
+      return Response.json({ messages: Array.isArray(messages) ? messages : [] });
+    }
+    if (path === "/chat/history" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch {}
+      const chat = String(body?.chat || "");
+      if (!chat) return Response.json({ ok: false, error: "chat required" }, { status: 400 });
+      const messages = Array.isArray(body?.messages)
+        ? body.messages
+            .filter(m => m && typeof m.content === "string" && ["user", "assistant"].includes(m.role))
+            .map(m => ({ role: m.role, content: m.content }))
+            .slice(-20)
+        : [];
+      await this.state.storage.put(`chat:${chat}`, messages);
+      return Response.json({ ok: true, count: messages.length });
+    }
+    if (path === "/chat/clear" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch {}
+      const chat = String(body?.chat || "");
+      if (chat) await this.state.storage.delete(`chat:${chat}`);
+      return Response.json({ ok: true });
     }
     return new Response("not found", { status: 404 });
   }
