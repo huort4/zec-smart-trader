@@ -7,7 +7,13 @@ const API = "https://mainnet.zklighter.elliot.ai/api/v1";
 const WS_URL = "wss://mainnet.zklighter.elliot.ai/stream";
 const LEVERAGE = 20;
 const COOLDOWN_MS = 5 * 60 * 1000;
-const MAX_TICKS = 1800;
+const WINDOW_MS = 5 * 60 * 1000;      // price history used by the strategy
+const MIN_HISTORY_MS = 4 * 60 * 1000; // no signals until this much history exists
+const MAX_TICKS = 20000;              // memory safety cap
+const HEARTBEAT_MS = 30 * 1000;       // Lighter closes sockets silent for 2 minutes
+const STALE_MS = 90 * 1000;
+const CONNECT_TIMEOUT_MS = 20 * 1000;
+const ERROR_NOTIFY_MS = 15 * 60 * 1000;
 
 const j = (x) => JSON.stringify(x);
 const num = (x) => {
@@ -16,19 +22,21 @@ const num = (x) => {
 };
 const pick = (...xs) => xs.find(x => x !== undefined && x !== null);
 
+// Returns true only when Telegram accepted the message.
 async function tg(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
-  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: j({
-      chat_id: env.TELEGRAM_CHAT_ID,
-      text,
-      disable_web_page_preview: true
-    })
-  });
-  if (!r.ok) console.error("Telegram send failed:", r.status, (await r.text()).slice(0, 300));
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat_id: env.TELEGRAM_CHAT_ID, text, disable_web_page_preview: true })
+    });
+    if (!r.ok) console.error("Telegram send failed:", r.status, (await r.text()).slice(0, 300));
+    return r.ok;
+  } catch (e) {
+    console.error("Telegram send error:", e?.name); // never log the URL: it contains the token
+    return false;
+  }
 }
 
 function fmt(x) {
@@ -47,26 +55,26 @@ function pct(a,b) { return b ? (a/b - 1) * 100 : 0; }
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/health") {
+    const path = url.pathname;
+    if (path === "/health") {
       return Response.json({ ok: true, service: "zec-smart-trader", mode: "signals-only" });
     }
-    if (url.pathname === "/start" || url.pathname === "/") {
-      const id = env.MONITOR.idFromName("zec-mainnet-monitor");
-      const stub = env.MONITOR.get(id);
-      const r = await stub.fetch("https://monitor.internal/start", { method: "POST" });
-      return new Response(await r.text(), { status: r.status, headers: { "content-type": "application/json" } });
+    if (!["/", "/start", "/status", "/test-telegram"].includes(path)) {
+      return new Response("Use /start, /status, /health or /test-telegram", { status: 404 });
     }
-    if (url.pathname === "/status") {
-      const id = env.MONITOR.idFromName("zec-mainnet-monitor");
-      const stub = env.MONITOR.get(id);
-      const r = await stub.fetch("https://monitor.internal/status");
-      return new Response(await r.text(), { status: r.status, headers: { "content-type": "application/json" } });
+    // Optional protection: if the ADMIN_KEY secret is set, require ?key=...
+    if (env.ADMIN_KEY && url.searchParams.get("key") !== env.ADMIN_KEY) {
+      return new Response("Unauthorized", { status: 401 });
     }
-    if (url.pathname === "/test-telegram") {
-      await tg(env, "✅ اتصال تلگرام به ZEC Smart Trader برقرار است.");
-      return Response.json({ ok: true, note: "If chat ID and token are valid, a Telegram test message was sent." });
+    if (path === "/test-telegram") {
+      const ok = await tg(env, "✅ اتصال تلگرام به ZEC Smart Trader برقرار است.");
+      return Response.json(
+        { ok, note: ok ? "Test message sent." : "Send failed. Check TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and that you sent /start to the bot." },
+        { status: ok ? 200 : 502 }
+      );
     }
-    return new Response("Use /start, /status, /health or /test-telegram", { status: 404 });
+    const stub = env.MONITOR.get(env.MONITOR.idFromName("zec-mainnet-monitor"));
+    return stub.fetch(`https://monitor.internal${path === "/status" ? "/status" : "/start"}`);
   }
 };
 
@@ -78,22 +86,29 @@ export class ZecMonitor {
     this.marketId = null;
     this.marketSymbol = null;
     this.ticks = [];
-    this.book = { bids: [], asks: [], at: 0 };
+    this.seenTrades = new Set();
     this.lastSignalAt = 0;
-    this.lastSignalKey = "";
     this.startedAt = null;
     this.lastMessageAt = null;
     this.lastPrice = null;
     this.lastError = null;
     this.connecting = false;
+    this.connectStartedAt = 0;
     this.subscribed = false;
+    this.lastEvalAt = 0;
+    this.resetBook();
+    // Survive restarts so the cooldown and "connected" notice are not repeated.
+    state.blockConcurrencyWhile(async () => {
+      this.lastSignalAt = (await state.storage.get("lastSignalAt")) || 0;
+      this.startedAt = (await state.storage.get("startedAt")) || null;
+    });
   }
 
   async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/start") {
       await this.start();
-      return Response.json({ ok: true, status: "starting", message: "Monitor startup requested." });
+      return Response.json({ ok: !this.lastError, status: "starting", error: this.lastError });
     }
     if (path === "/status") {
       return Response.json({
@@ -102,6 +117,9 @@ export class ZecMonitor {
         market: this.marketSymbol,
         market_id: this.marketId,
         last_price: this.lastPrice,
+        ticks_in_window: this.ticks.length,
+        history_seconds: this.ticks.length ? Math.round((Date.now() - this.ticks[0].t) / 1000) : 0,
+        order_book_ready: this.book.ready,
         last_message_at: this.lastMessageAt,
         last_error: this.lastError,
         uptime_started_at: this.startedAt
@@ -110,20 +128,31 @@ export class ZecMonitor {
     return new Response("not found", { status: 404 });
   }
 
+  resetBook() {
+    this.book = { bids: new Map(), asks: new Map(), nonce: null, at: 0, ready: false };
+  }
+
   async start() {
-    if (this.connecting || (this.ws && this.ws.readyState === 1)) return;
+    if (this.connecting) return;
+    if (this.ws && this.ws.readyState === 1) return;
+    if (this.ws && this.ws.readyState === 0 && Date.now() - this.connectStartedAt < CONNECT_TIMEOUT_MS) return;
     this.connecting = true;
     try {
-      await this.findMarket();
-      await this.connectStream();
+      // Heartbeat / watchdog; set first so a failure below is always retried.
+      await this.state.storage.setAlarm(Date.now() + HEARTBEAT_MS);
+      if (this.marketId === null) await this.findMarket();
+      this.connectStream();
+      this.lastError = null;
     } catch (e) {
       this.lastError = String(e?.message || e);
       console.error("start:", this.lastError);
-      await tg(this.env, `⚠️ خطای راه‌اندازی ZEC Monitor:\n${this.lastError}`);
-      await this.state.storage.setAlarm(Date.now() + 15000);
+      const last = (await this.state.storage.get("lastErrorNotifyAt")) || 0;
+      if (Date.now() - last > ERROR_NOTIFY_MS) {
+        await this.state.storage.put("lastErrorNotifyAt", Date.now());
+        await tg(this.env, `⚠️ خطای راه‌اندازی ZEC Monitor:\n${this.lastError}`);
+      }
     } finally {
       this.connecting = false;
-    this.subscribed = false;
     }
   }
 
@@ -138,32 +167,47 @@ export class ZecMonitor {
       const symbol = String(pick(m.symbol, m.market_symbol, m.name, "")).toUpperCase();
       const type = String(pick(m.market_type, m.type, "perp")).toLowerCase();
       const status = String(pick(m.status, "active")).toLowerCase();
-      return (symbol === "ZEC" || symbol === "ZEC-USD" || symbol === "ZEC/USDC" || symbol.startsWith("ZEC"))
-        && (type.includes("perp") || type === "perpetual")
-        && (status === "active" || status === "1" || status === "trading");
+      return ["ZEC", "ZEC-USD", "ZEC-PERP"].includes(symbol)
+        && type.includes("perp")
+        && ["active", "1", "trading"].includes(status);
     });
     if (!market) throw new Error("No active ZEC perpetual found in Lighter /orderBooks. Check the market listing.");
-    this.marketId = Number(pick(market.market_id, market.market_index, market.id));
-    if (!Number.isInteger(this.marketId)) throw new Error("ZEC market found but market_id was missing.");
+    const id = num(pick(market.market_id, market.market_index, market.id));
+    if (!Number.isInteger(id)) throw new Error("ZEC market found but market_id was missing.");
+    this.marketId = id;
     this.marketSymbol = String(pick(market.symbol, "ZEC"));
   }
 
-  async connectStream() {
-    if (this.ws) {
-      try { this.ws.close(1000, "reconnect"); } catch {}
-      this.ws = null;
+  closeStream(reason) {
+    const ws = this.ws;
+    this.ws = null;
+    this.subscribed = false;
+    this.resetBook();
+    if (ws) {
+      try { ws.close(1000, reason); } catch {}
     }
+  }
+
+  connectStream() {
+    this.closeStream("reconnect");
     const ws = new WebSocket(`${WS_URL}?readonly=true`);
     this.ws = ws;
-    this.subscribed = false;
+    this.connectStartedAt = Date.now();
+    this.lastMessageAt = null;
+
     ws.addEventListener("open", async () => {
+      if (this.ws !== ws) return;
       this.lastError = null;
-      // Fallback in case this endpoint does not emit a connected frame.
-      setTimeout(() => this.subscribe(), 1500);
-      this.startedAt = this.startedAt || new Date().toISOString();
-      await tg(this.env, `🟢 ZEC Monitor متصل شد\nبازار: ${this.marketSymbol} (ID ${this.marketId})\nحالت: Futures / Isolated reference / ${LEVERAGE}x\nفقط سیگنال؛ بدون ثبت سفارش.`);
+      // Fallback in case the server does not emit a "connected" frame.
+      setTimeout(() => { if (this.ws === ws) this.subscribe(); }, 1500);
+      if (!this.startedAt) {
+        this.startedAt = new Date().toISOString();
+        await this.state.storage.put("startedAt", this.startedAt);
+        await tg(this.env, `🟢 ZEC Monitor متصل شد\nبازار: ${this.marketSymbol} (ID ${this.marketId})\nحالت: Futures / Isolated reference / ${LEVERAGE}x\nفقط سیگنال؛ بدون ثبت سفارش.`);
+      }
     });
     ws.addEventListener("message", ev => {
+      if (this.ws !== ws) return;
       this.lastMessageAt = new Date().toISOString();
       let msg;
       try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch { return; }
@@ -173,94 +217,133 @@ export class ZecMonitor {
       });
     });
     ws.addEventListener("error", () => {
-      this.lastError = "WebSocket error";
+      if (this.ws === ws) this.lastError = "WebSocket error";
     });
     ws.addEventListener("close", async () => {
-      this.ws = null;
-      this.subscribed = false;
-      await this.state.storage.setAlarm(Date.now() + 10000);
+      if (this.ws !== ws) return; // an old socket must not clear the new one
+      this.closeStream("closed");
+      await this.state.storage.setAlarm(Date.now() + 5000);
     });
-    // The Lighter stream emits "connected" before accepting public subscriptions.
-    // If connected is not emitted by the server, a small delay fallback subscribes.
-    await this.state.storage.setAlarm(Date.now() + 12 * 60 * 1000);
   }
 
   subscribe() {
     if (!this.ws || this.ws.readyState !== 1 || this.subscribed) return;
     this.subscribed = true;
-    for (const channel of [
-      `trade/${this.marketId}`,
-      `order_book/${this.marketId}`,
-      `market_stats/${this.marketId}`
-    ]) {
-      this.ws.send(j({ type: "subscribe", channel }));
+    for (const channel of ["trade", "order_book", "market_stats"]) {
+      this.ws.send(j({ type: "subscribe", channel: `${channel}/${this.marketId}` }));
     }
   }
 
   async handleMessage(m) {
-    const type = String(m.type || m.channel || "");
-    if (type === "connected" || type === "connected/") {
-      this.subscribe();
+    const type = String(m.type || "");
+    if (type === "connected") return this.subscribe();
+    if (type === "ping") return this.ws?.send(j({ type: "pong" }));
+    if (type === "shutdown") {
+      this.closeStream("server shutdown");
+      await this.state.storage.setAlarm(Date.now() + 2000);
       return;
     }
-    // Some deployments send subscription acknowledgements without a "connected" event.
-    if (type.includes("subscribed")) return;
+    if (m.error) {
+      this.lastError = `Lighter: ${m.error.code} ${m.error.message}`;
+      return;
+    }
 
-    const channel = String(m.channel || "");
-    const payload = pick(m.data, m);
-    if (type.includes("trade") || channel.startsWith("trade/")) {
-      const trades = pick(payload.trades, payload.data, m.trades, Array.isArray(payload) ? payload : null);
-      if (Array.isArray(trades)) {
-        for (const t of trades) {
-          const price = num(pick(t.price, t.px, t.last_price));
-          const size = num(pick(t.size, t.amount, t.qty, t.base_amount));
-          if (price && price > 0) this.addTick(price, size || 0, String(pick(t.side, t.taker_side, "")));
-        }
-      }
+    if (type.endsWith("/trade")) {
+      // The "subscribed/trade" snapshot seeds history; signals only fire on updates.
+      const trades = [...(m.trades || []), ...(m.liquidation_trades || [])]
+        .sort((a, b) => a.timestamp - b.timestamp);
+      let added = false;
+      for (const t of trades) added = this.addTick(t) || added;
+      if (added && type === "update/trade") await this.evaluate();
       return;
     }
-    if (type.includes("order_book") || channel.startsWith("order_book/")) {
-      const ob = pick(payload.order_book, payload.book, payload);
-      if (ob && Array.isArray(ob.bids) && Array.isArray(ob.asks)) {
-        this.book = { bids: ob.bids, asks: ob.asks, at: Date.now() };
-      }
+    if (type.endsWith("/order_book") && m.order_book) {
+      this.applyBook(m.order_book, type === "subscribed/order_book");
       return;
     }
-    if (type.includes("market_stats") || channel.startsWith("market_stats/")) {
-      const stats = pick(payload.market_stats, payload);
-      const p = num(pick(stats.mark_price, stats.last_trade_price, stats.mid_price));
-      if (p && p > 0 && !this.lastPrice) this.lastPrice = p;
+    if (type.endsWith("/market_stats") && m.market_stats) {
+      const p = num(pick(m.market_stats.last_trade_price, m.market_stats.mark_price));
+      if (p > 0 && !this.ticks.length) this.lastPrice = p;
     }
   }
 
-  addTick(price, size, side) {
+  // The first order book message is a full snapshot; later ones are changed levels only.
+  applyBook(ob, snapshot) {
+    if (snapshot) this.resetBook();
+    else if (!this.book.ready) return;
+    else if (ob.begin_nonce !== undefined && this.book.nonce !== null && ob.begin_nonce !== this.book.nonce) {
+      // Missed an update: resubscribe to get a fresh snapshot.
+      this.resetBook();
+      const channel = `order_book/${this.marketId}`;
+      this.ws?.send(j({ type: "unsubscribe", channel }));
+      this.ws?.send(j({ type: "subscribe", channel }));
+      return;
+    }
+    for (const side of ["bids", "asks"]) {
+      for (const level of ob[side] || []) {
+        const price = num(level.price), size = num(level.size);
+        if (price === null || size === null) continue;
+        if (size > 0) this.book[side].set(price, size);
+        else this.book[side].delete(price);
+      }
+    }
+    this.book.nonce = pick(ob.nonce, null);
+    this.book.at = Date.now();
+    this.book.ready = true;
+  }
+
+  addTick(trade) {
+    const price = num(trade.price);
+    const size = num(trade.size) || 0;
     const now = Date.now();
+    const t = Math.min(num(trade.timestamp) || now, now);
+    if (!(price > 0) || now - t > WINDOW_MS) return false;
+    const id = pick(trade.trade_id_str, trade.trade_id);
+    if (id !== undefined) {
+      if (this.seenTrades.has(String(id))) return false;
+      this.seenTrades.add(String(id));
+      if (this.seenTrades.size > MAX_TICKS) this.seenTrades.delete(this.seenTrades.values().next().value);
+    }
     this.lastPrice = price;
-    this.ticks.push({ t: now, p: price, v: size, s: side });
-    if (this.ticks.length > MAX_TICKS) this.ticks.splice(0, this.ticks.length - MAX_TICKS);
-    this.evaluate().catch(e => console.error("evaluate:", e));
+    // Keep ticks ordered by time, also after a reconnect snapshot.
+    let i = this.ticks.length;
+    while (i > 0 && this.ticks[i - 1].t > t) i--;
+    this.ticks.splice(i, 0, { t, p: price, v: size });
+    let drop = 0;
+    while (drop < this.ticks.length && now - this.ticks[drop].t > WINDOW_MS) drop++;
+    drop = Math.max(drop, this.ticks.length - MAX_TICKS);
+    if (drop) this.ticks.splice(0, drop);
+    return true;
   }
 
   bookImbalance() {
-    if (!this.book.at || Date.now() - this.book.at > 15000) return null;
-    const sum = xs => xs.slice(0, 10).reduce((a, x) => a + (num(x.size) || 0), 0);
-    const bid = sum(this.book.bids), ask = sum(this.book.asks);
+    if (!this.book.ready || Date.now() - this.book.at > 15000) return null;
+    const top = (map, dir) => [...map.entries()]
+      .sort((a, b) => dir * (a[0] - b[0]))
+      .slice(0, 10)
+      .reduce((sum, [, size]) => sum + size, 0);
+    const bid = top(this.book.bids, -1), ask = top(this.book.asks, 1);
     return bid + ask > 0 ? bid / (bid + ask) : null;
   }
 
   async evaluate() {
     const now = Date.now();
+    if (now - this.lastEvalAt < 1000 || now - this.lastSignalAt < COOLDOWN_MS) return;
+    this.lastEvalAt = now;
+    // A 5-minute move or breakout is meaningless without enough history.
+    if (!this.ticks.length || now - this.ticks[0].t < MIN_HISTORY_MS) return;
     const recent = this.ticks.filter(x => now - x.t <= 60_000);
     const older = this.ticks.filter(x => now - x.t <= 5 * 60_000);
     if (recent.length < 12 || older.length < 40) return;
 
     const prices = older.map(x => x.p);
     const closes1m = [];
-    for (let i = 0; i < 5; i++) {
-      const w = this.ticks.filter(x => x.t > now - (i+1)*60_000 && x.t <= now - i*60_000);
-      if (w.length) closes1m.unshift(w[w.length-1].p);
+    let close = older[0].p;
+    for (let i = 4; i >= 0; i--) {
+      const w = older.filter(x => x.t > now - (i+1)*60_000 && x.t <= now - i*60_000);
+      if (w.length) close = w[w.length-1].p;
+      closes1m.push(close); // a minute without trades keeps the previous close
     }
-    if (closes1m.length < 4) return;
 
     const last = recent[recent.length-1].p;
     const oneMinAgo = recent[0].p;
@@ -307,11 +390,9 @@ export class ZecMonitor {
     const sl = side === "LONG" ? entry-risk : entry+risk;
     const tp1 = side === "LONG" ? entry+2*risk : entry-2*risk;
     const tp2 = side === "LONG" ? entry+3*risk : entry-3*risk;
-    const key = `${side}:${Math.round(entry*100)/100}`;
-    if (now - this.lastSignalAt < COOLDOWN_MS || key === this.lastSignalKey) return;
 
     this.lastSignalAt = now;
-    this.lastSignalKey = key;
+    await this.state.storage.put("lastSignalAt", now);
     const imbalanceText = imbalance === null ? "ناموجود/قدیمی" : `${(imbalance*100).toFixed(1)}% سمت خرید`;
     const msg =
 `🚨 سیگنال احتمالی ZEC ${side}
@@ -332,23 +413,16 @@ export class ZecMonitor {
     await tg(this.env, msg);
   }
 
+  // Runs every 30 s: keeps the object and socket alive, reconnects if needed.
   async alarm() {
-    // Reconnect periodically so an outbound connection never becomes the only
-    // liveness mechanism. Cloudflare documents a 15-minute cap for eviction prevention.
-    try {
-      if (this.ws) {
-        try { this.ws.close(1000, "scheduled refresh"); } catch {}
-      }
-      this.ws = null;
-      this.subscribed = false;
-      await this.findMarket();
-      await this.connectStream();
-      // If the server has already opened but no "connected" message was observed,
-      // send subscriptions as a fallback after the socket has had time to open.
-      await this.state.storage.setAlarm(Date.now() + 12000);
-    } catch (e) {
-      this.lastError = String(e?.message || e);
-      await this.state.storage.setAlarm(Date.now() + 15000);
+    const open = this.ws && this.ws.readyState === 1;
+    const silentSince = this.lastMessageAt ? Date.parse(this.lastMessageAt) : this.connectStartedAt;
+    if (open && Date.now() - silentSince < STALE_MS) {
+      try { this.ws.send(j({ type: "ping" })); } catch { this.closeStream("ping failed"); }
+    } else if (open) {
+      this.closeStream("stale");
     }
+    await this.state.storage.setAlarm(Date.now() + HEARTBEAT_MS);
+    await this.start(); // no-op while the connection is healthy
   }
 }
