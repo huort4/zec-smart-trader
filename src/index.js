@@ -22,48 +22,59 @@ const num = (x) => {
 };
 const pick = (...xs) => xs.find(x => x !== undefined && x !== null);
 
+// Low-level Telegram call. Never logs the URL: it contains the token.
+async function tgApi(env, method, body) {
+  if (!env.TELEGRAM_BOT_TOKEN) return null;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j(body)
+    });
+    if (!r.ok) {
+      console.error(`Telegram ${method} failed:`, r.status, (await r.text()).slice(0, 200));
+      return null;
+    }
+    try { return await r.json(); } catch { return {}; }
+  } catch (e) {
+    console.error(`Telegram ${method} error:`, e?.name);
+    return null;
+  }
+}
+
 // Returns true only when Telegram accepted the message.
 async function tg(env, text, chatId = env.TELEGRAM_CHAT_ID) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: j({ chat_id: chatId, text, disable_web_page_preview: true })
-    });
-    if (!r.ok) console.error("Telegram send failed:", r.status, (await r.text()).slice(0, 300));
-    return r.ok;
-  } catch (e) {
-    console.error("Telegram send error:", e?.name); // never log the URL: it contains the token
-    return false;
-  }
+  return !!(await tgApi(env, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true }));
+}
+
+// A message with inline buttons (the fixed settings keyboard).
+async function tgButtons(env, chatId, text, inline_keyboard) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId) return false;
+  return !!(await tgApi(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard }
+  }));
+}
+
+// Stops the button spinner; optional small toast text.
+async function tgAnswer(env, callbackId, text = "") {
+  if (!env.TELEGRAM_BOT_TOKEN || !callbackId) return;
+  await tgApi(env, "answerCallbackQuery", { callback_query_id: callbackId, text: String(text).slice(0, 200) });
 }
 
 // Best effort: delete a single message (used after saving an API key).
 async function tgDelete(env, chatId, messageId) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId || messageId === undefined || messageId === null) return false;
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/deleteMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: j({ chat_id: chatId, message_id: messageId })
-    });
-    return r.ok;
-  } catch {
-    return false;
-  }
+  return !!(await tgApi(env, "deleteMessage", { chat_id: chatId, message_id: messageId }));
 }
 
 // "typing" indicator; best effort, never throws.
 async function tgTyping(env, chatId) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
-  try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendChatAction`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: j({ chat_id: chatId, action: "typing" })
-    });
-  } catch {}
+  await tgApi(env, "sendChatAction", { chat_id: chatId, action: "typing" });
 }
 
 // Telegram rejects messages longer than 4096 characters.
@@ -118,6 +129,54 @@ function maskKey(key) {
   if (!k) return "تنظیم نشده";
   if (k.length <= 4) return "••••";
   return `••••${k.slice(-4)}`;
+}
+
+// --- Fixed inline keyboard + guided settings flow -------------------------------
+
+// The ordered steps of each flow. "full" is the model-change button.
+const FLOW_MODES = {
+  full: ["baseUrl", "apiKey", "model"],
+  both: ["baseUrl", "apiKey"],
+  base: ["baseUrl"],
+  key: ["apiKey"],
+  model: ["model"]
+};
+const FLOW_STEP_TITLES = {
+  baseUrl: "🔗 Base URL",
+  apiKey: "🔑 API key",
+  model: "🤖 مدل"
+};
+const FLOW_TTL_MS = 15 * 60 * 1000; // an abandoned flow stops after this
+
+// This keyboard is sent with every settings answer, so it stays in the chat.
+const AI_KEYBOARD = [
+  [{ text: "⚙️ تنظیم / تعویض Base URL و API key", callback_data: "ai:both" }],
+  [{ text: "🤖 تعویض مدل (Base URL ← API key ← مدل)", callback_data: "ai:flow" }],
+  [{ text: "🔗 فقط Base URL", callback_data: "ai:base" }, { text: "🔑 فقط API key", callback_data: "ai:key" }],
+  [{ text: "🧪 تست اتصال", callback_data: "ai:test" }, { text: "♻️ برگشت به تنظیمات ورکر", callback_data: "ai:reset" }],
+  [{ text: "📊 وضعیت ZEC", callback_data: "cmd:status" }]
+];
+
+const FLOW_KEYBOARD = [
+  [{ text: "⏭ همین بمونه", callback_data: "ai:skip" }],
+  [{ text: "✖️ لغو", callback_data: "ai:cancel" }]
+];
+
+function stepPrompt(step, steps, cfg) {
+  const index = Math.max(0, steps.indexOf(step)) + 1;
+  const current = step === "baseUrl" ? cfg.baseUrl : step === "apiKey" ? maskKey(cfg.apiKey) : cfg.model;
+  const hint = step === "baseUrl"
+    ? "آدرس جدید را همین‌جا بنویس و بفرست. نمونه: https://www.freeai.com/api/v1"
+    : step === "apiKey"
+      ? "کلید جدید را همین‌جا بفرست. پیام کلید بعد از ذخیره پاک می‌شود."
+      : "نام مدل را همین‌جا بفرست. نمونه: moonshotai/kimi-k3.1-pro";
+  return [
+    `مرحله ${index} از ${steps.length} — ${FLOW_STEP_TITLES[step]}`,
+    `مقدار فعلی: ${current || "تنظیم نشده"}`,
+    "",
+    hint,
+    "برای نگه‌داشتن مقدار فعلی، «همین بمونه» را بزن."
+  ].join("\n");
 }
 
 function fmt(x) {
@@ -241,6 +300,148 @@ async function clearAiConfig(stub) {
   await stub.fetch("https://monitor.internal/ai/config", { method: "DELETE" });
 }
 
+// Guided flow state: { mode, step, at }. It never holds the values Kaya types.
+async function getFlow(stub, chatId) {
+  try {
+    const r = await stub.fetch(`https://monitor.internal/ai/flow?chat=${encodeURIComponent(chatId)}`);
+    if (!r.ok) return null;
+    const body = await r.json();
+    const flow = body?.flow;
+    if (!flow || typeof flow !== "object" || !FLOW_MODES[flow.mode]) return null;
+    if (!FLOW_MODES[flow.mode].includes(flow.step)) return null;
+    if (Date.now() - Number(flow.at || 0) > FLOW_TTL_MS) {
+      await clearFlow(stub, chatId);
+      return null;
+    }
+    return flow;
+  } catch {
+    return null;
+  }
+}
+
+async function setFlow(stub, chatId, mode, step) {
+  try {
+    await stub.fetch("https://monitor.internal/ai/flow", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat: chatId, mode, step })
+    });
+  } catch (e) {
+    console.error("set flow:", e?.name);
+  }
+}
+
+async function clearFlow(stub, chatId) {
+  try {
+    await stub.fetch("https://monitor.internal/ai/flow", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: j({ chat: chatId, mode: "", step: "" })
+    });
+  } catch (e) {
+    console.error("clear flow:", e?.name);
+  }
+}
+
+async function aiSummaryText(stub, env, head) {
+  const cfg = await effectiveAiConfig(stub, env);
+  const saved = await getSavedAiConfig(stub);
+  const source = saved.apiKey || saved.baseUrl || saved.model ? "ذخیره‌شده در ربات" : "تنظیمات ورکر (env)";
+  return [
+    head,
+    `Base URL: ${cfg.baseUrl}`,
+    `API key: ${maskKey(cfg.apiKey)}`,
+    `مدل: ${cfg.model}`,
+    `منبع: ${source}`
+  ].join("\n");
+}
+
+async function sendAiMenu(env, stub, chatId, head) {
+  const text = await aiSummaryText(stub, env, head);
+  await tgButtons(env, chatId, text, AI_KEYBOARD);
+}
+
+async function startFlow(env, stub, chatId, mode) {
+  const steps = FLOW_MODES[mode] || FLOW_MODES.full;
+  const step = steps[0];
+  await setFlow(stub, chatId, FLOW_MODES[mode] ? mode : "full", step);
+  const cfg = await effectiveAiConfig(stub, env);
+  await tgButtons(env, chatId, stepPrompt(step, steps, cfg), FLOW_KEYBOARD);
+}
+
+// Saves the value of the current step, then asks for the next one or confirms.
+async function advanceFlow(env, stub, chatId, flow) {
+  const steps = FLOW_MODES[flow.mode] || FLOW_MODES.full;
+  const next = steps[steps.indexOf(flow.step) + 1];
+  if (!next) {
+    await clearFlow(stub, chatId);
+    return sendAiMenu(env, stub, chatId, "✅ تنظیمات ذخیره شد.");
+  }
+  await setFlow(stub, chatId, flow.mode, next);
+  const cfg = await effectiveAiConfig(stub, env);
+  await tgButtons(env, chatId, stepPrompt(next, steps, cfg), FLOW_KEYBOARD);
+}
+
+// Returns true when the message was used by the flow, so the AI does not answer it.
+async function handleFlowInput(env, stub, chatId, flow, text, messageId) {
+  const value = String(text || "").trim();
+  if (!value) return true;
+  if (flow.step === "baseUrl" && !/^https?:\/\/\S+$/i.test(value)) {
+    await tg(env, "❌ آدرس باید با http:// یا https:// شروع شود. دوباره بفرست یا «لغو» را بزن.", chatId);
+    return true;
+  }
+  if (flow.step === "apiKey" && /\s/.test(value)) {
+    await tg(env, "❌ کلید نباید فاصله داشته باشد. دوباره بفرست یا «لغو» را بزن.", chatId);
+    return true;
+  }
+  if (flow.step === "baseUrl") {
+    await saveAiConfig(stub, { baseUrl: value });
+  } else if (flow.step === "apiKey") {
+    await saveAiConfig(stub, { apiKey: value });
+    await tgDelete(env, chatId, messageId); // the key must not stay in the chat
+  } else if (flow.step === "model") {
+    await saveAiConfig(stub, { model: value });
+  }
+  await advanceFlow(env, stub, chatId, flow);
+  return true;
+}
+
+async function runAiTest(env, stub) {
+  const cfg = await effectiveAiConfig(stub, env);
+  if (!cfg.apiKey) return "❌ هیچ API key تنظیم نشده. با دکمه «API key» آن را ثبت کن.";
+  const res = await callAi(cfg, [{ role: "user", content: "Reply with the single word: ok" }], 16);
+  if (res.ok) return `✅ اتصال برقرار است.\nBase URL: ${cfg.baseUrl}\nمدل: ${cfg.model}`;
+  const code = res.status ? `کد ${res.status}` : "خطای شبکه";
+  return `❌ اتصال برقرار نشد (${code}).\nBase URL و مدل را از دکمه‌های تنظیمات بررسی کن.`;
+}
+
+async function handleCallback(env, chatId, data) {
+  const stub = await monitorStub(env);
+  if (data === "ai:flow") return startFlow(env, stub, chatId, "full");
+  if (data === "ai:both") return startFlow(env, stub, chatId, "both");
+  if (data === "ai:base") return startFlow(env, stub, chatId, "base");
+  if (data === "ai:key") return startFlow(env, stub, chatId, "key");
+  if (data === "ai:model") return startFlow(env, stub, chatId, "model");
+  if (data === "ai:skip") {
+    const flow = await getFlow(stub, chatId);
+    if (!flow) return sendAiMenu(env, stub, chatId, "⚙️ تنظیمات هوش مصنوعی");
+    return advanceFlow(env, stub, chatId, flow);
+  }
+  if (data === "ai:cancel") {
+    await clearFlow(stub, chatId);
+    return sendAiMenu(env, stub, chatId, "✖️ لغو شد. تغییری ذخیره نشد.");
+  }
+  if (data === "ai:test") return tgButtons(env, chatId, await runAiTest(env, stub), AI_KEYBOARD);
+  if (data === "ai:reset") {
+    await clearAiConfig(stub);
+    return sendAiMenu(env, stub, chatId, "♻️ تنظیمات ذخیره‌شده پاک شد. حالا از تنظیمات ورکر (env) استفاده می‌شود.");
+  }
+  if (data === "cmd:status") {
+    return tgButtons(env, chatId, statusText(await monitorStatus(env)), AI_KEYBOARD);
+  }
+  return sendAiMenu(env, stub, chatId, "⚙️ تنظیمات هوش مصنوعی");
+}
+
 async function effectiveAiConfig(stub, env) {
   const saved = await getSavedAiConfig(stub);
   const baseUrl = saved.baseUrl || env.AI_BASE_URL || DEFAULT_AI_BASE;
@@ -318,72 +519,55 @@ async function handleCommand(env, chatId, cmd, arg, messageId) {
   const stub = await monitorStub(env);
   const wantsAi = ["/ai", "/settings", "/apikey"].includes(cmd);
   if (wantsAi) {
-    const cfg = await effectiveAiConfig(stub, env);
-    const saved = await getSavedAiConfig(stub);
-    const source = saved.apiKey || saved.baseUrl || saved.model ? "ذخیره‌شده در ربات" : "تنظیمات ورکر (env)";
-    await tg(env, [
+    await sendAiMenu(env, stub, chatId, [
       "⚙️ تنظیمات هوش مصنوعی",
-      `Base URL: ${cfg.baseUrl}`,
-      `مدل: ${cfg.model}`,
-      `API key: ${maskKey(cfg.apiKey)}`,
-      `منبع: ${source}`,
-      "",
-      "دستورها:",
-      "/setbase <url> — تغییر Base URL (مثلاً https://www.freeai.com/api/v1)",
-      "/setkey <key> — ثبت یا تعویض API key",
-      "/setmodel <model> — تغییر مدل",
-      "/testai — آزمایش اتصال",
-      "/resetai — برگشت به تنظیمات ورکر",
-      "",
-      "/status — وضعیت مانیتور ZEC",
-      "/price — قیمت لحظه‌ای ZEC",
-      "/reset — پاک کردن تاریخچه چت"
-    ].join("\n"), chatId);
+      "دکمه‌ها را بزن. ترتیب تعویض مدل: Base URL ← API key ← مدل.",
+      "دستورهای متنی هم مثل قبل کار می‌کنند: /setbase /setkey /setmodel /testai /resetai",
+      ""
+    ].join("\n"));
     return;
   }
   if (cmd === "/setbase") {
-    if (!arg) return tg(env, "نحوه استفاده: /setbase https://www.freeai.com/api/v1", chatId);
+    if (!arg) return tgButtons(env, chatId, "نحوه استفاده: /setbase https://www.freeai.com/api/v1", AI_KEYBOARD);
     if (!/^https?:\/\//i.test(arg)) return tg(env, "❌ آدرس باید با http:// یا https:// شروع شود.", chatId);
     await saveAiConfig(stub, { baseUrl: arg });
-    return tg(env, `✅ Base URL ذخیره شد:\n${arg}`, chatId);
+    return tgButtons(env, chatId, `✅ Base URL ذخیره شد:\n${arg}`, AI_KEYBOARD);
   }
   if (cmd === "/setkey" || cmd === "/setapi") {
-    if (!arg) return tg(env, "نحوه استفاده: /setkey <api-key>", chatId);
+    if (!arg) return tgButtons(env, chatId, "نحوه استفاده: /setkey <api-key>", AI_KEYBOARD);
     await saveAiConfig(stub, { apiKey: arg });
     // Best effort: remove the message that contains the key.
     await tgDelete(env, chatId, messageId);
-    return tg(env, `✅ API key ذخیره شد (${maskKey(arg)}). پیام حاوی کلید پاک شد.`, chatId);
+    return tgButtons(env, chatId, `✅ API key ذخیره شد (${maskKey(arg)}). پیام حاوی کلید پاک شد.`, AI_KEYBOARD);
   }
   if (cmd === "/setmodel") {
-    if (!arg) return tg(env, "نحوه استفاده: /setmodel meta/llama-3.3-70b-instruct", chatId);
+    if (!arg) return tgButtons(env, chatId, "نحوه استفاده: /setmodel moonshotai/kimi-k3.1-pro", AI_KEYBOARD);
     await saveAiConfig(stub, { model: arg });
-    return tg(env, `✅ مدل ذخیره شد:\n${arg}`, chatId);
+    return tgButtons(env, chatId, `✅ مدل ذخیره شد:\n${arg}`, AI_KEYBOARD);
   }
   if (cmd === "/testai") {
-    const cfg = await effectiveAiConfig(stub, env);
-    if (!cfg.apiKey) return tg(env, "❌ هیچ API key تنظیم نشده. با /setkey آن را ثبت کن.", chatId);
-    const res = await callAi(cfg, [{ role: "user", content: "Reply with the single word: ok" }], 16);
-    if (res.ok) return tg(env, `✅ اتصال برقرار است.\nمدل: ${cfg.model}`, chatId);
-    const code = res.status ? `کد ${res.status}` : "خطاي شبکه";
-    return tg(env, `❌ اتصال برقرار نشد (${code}).\nBase URL و مدل را با /ai بررسی کن.`, chatId);
+    return tgButtons(env, chatId, await runAiTest(env, stub), AI_KEYBOARD);
   }
   if (cmd === "/resetai") {
     await clearAiConfig(stub);
-    return tg(env, "♻️ تنظیمات ذخیره‌شده پاک شد. حالا از تنظیمات ورکر (env) استفاده می‌شود.", chatId);
+    return sendAiMenu(env, stub, chatId, "♻️ تنظیمات ذخیره‌شده پاک شد. حالا از تنظیمات ورکر (env) استفاده می‌شود.");
   }
   if (cmd === "/start" || cmd === "/help") {
-    await tg(env, [
+    await tgButtons(env, chatId, [
       "👋 سلام کایا! من دستیار تلگرامی ZEC Smart Trader هستم.",
       "هر سوالی داشتی بنویس؛ درباره بازار، معامله، کد یا هر چیز روزمره جواب می‌دهم.",
+      "",
+      "دکمه‌های تنظیمات هوش مصنوعی پایین همین پیام هستند و همیشه همراه پاسخ‌ها می‌آیند.",
       "",
       "دستورها:",
       "/status — وضعیت مانیتور ZEC",
       "/price — قیمت لحظه‌ای ZEC",
       "/reset — پاک کردن تاریخچه چت",
-      "/ai — تنظیمات هوش مصنوعی و تعویض API",
+      "/ai — تنظیمات هوش مصنوعی و تعویض API key و مدل",
+      "/cancel — لغو تنظیمات مرحله‌ای",
       "",
       "سیگنال‌های ZEC مثل قبل خودکار ارسال می‌شوند. من سفارش ثبت نمی‌کنم و سود را تضمین نمی‌کنم."
-    ].join("\n"), chatId);
+    ].join("\n"), AI_KEYBOARD);
     return;
   }
   if (cmd === "/status") {
@@ -411,9 +595,19 @@ async function processMessage(env, chatId, text, messageId) {
       const cmd = parts[0].split("@")[0].toLowerCase();
       // Commands never enter chat history; key text stays out of the AI path.
       const arg = parts.slice(1).join(" ").trim();
+      if (cmd === "/cancel") {
+        const stub = await monitorStub(env);
+        await clearFlow(stub, chatId);
+        await sendAiMenu(env, stub, chatId, "✖️ تنظیمات مرحله‌ای لغو شد. حالا می‌توانی دوباره شروع کنی.");
+        return;
+      }
       await handleCommand(env, chatId, cmd, arg, messageId);
       return;
     }
+    // An open settings step takes the next typed value, not the AI.
+    const stub = await monitorStub(env);
+    const flow = await getFlow(stub, chatId);
+    if (flow && (await handleFlowInput(env, stub, chatId, flow, text, messageId))) return;
     await tgTyping(env, chatId);
     await aiReply(env, chatId, text);
   } catch (e) {
@@ -430,6 +624,22 @@ async function telegramWebhook(request, env, ctx) {
   }
   if (env.TELEGRAM_WEBHOOK_SECRET &&
       request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_WEBHOOK_SECRET) {
+    return new Response("ok");
+  }
+  // Inline keyboard taps arrive as callback_query, not as messages.
+  const cb = update?.callback_query;
+  if (cb) {
+    const cbChat = cb.message?.chat?.id;
+    if (cbChat === undefined || cbChat === null) return new Response("ok");
+    if (!env.TELEGRAM_CHAT_ID || String(cbChat) !== String(env.TELEGRAM_CHAT_ID)) return new Response("ok");
+    const data = typeof cb.data === "string" ? cb.data.trim() : "";
+    if (!data) return new Response("ok");
+    const cbWork = (async () => {
+      await tgAnswer(env, cb.id);
+      await handleCallback(env, String(cbChat), data);
+    })().catch(e => console.error("callback:", e?.name, String(e?.message || e).slice(0, 200)));
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(cbWork);
+    else await cbWork;
     return new Response("ok");
   }
   const msg = update?.message || update?.edited_message;
@@ -510,6 +720,27 @@ export class ZecMonitor {
     }
     if (path === "/ai/config" && request.method === "DELETE") {
       await this.state.storage.delete("aiConfig");
+      return Response.json({ ok: true });
+    }
+    // Guided settings flow state per chat: { mode, step, at }. Holds no values.
+    if (path === "/ai/flow" && request.method === "GET") {
+      const chat = new URL(request.url).searchParams.get("chat") || "";
+      if (!chat) return Response.json({ flow: null });
+      const flow = (await this.state.storage.get(`aiFlow:${chat}`)) || null;
+      return Response.json({ flow: flow && typeof flow === "object" ? flow : null });
+    }
+    if (path === "/ai/flow" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch {}
+      const chat = String(body?.chat || "");
+      if (!chat) return Response.json({ ok: false, error: "chat required" }, { status: 400 });
+      const mode = String(body?.mode || "");
+      const step = String(body?.step || "");
+      if (FLOW_MODES[mode] && FLOW_MODES[mode].includes(step)) {
+        await this.state.storage.put(`aiFlow:${chat}`, { mode, step, at: Date.now() });
+      } else {
+        await this.state.storage.delete(`aiFlow:${chat}`);
+      }
       return Response.json({ ok: true });
     }
     // Per-chat assistant history, kept in this object's SQLite storage.
