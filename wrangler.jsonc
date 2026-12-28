@@ -1,0 +1,21 @@
+{
+  "name": "zec-smart-trader",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-28",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MONITOR",
+        "class_name": "ZecMonitor"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "ZecMonitor"
+      ]
+    }
+  ]
+}
