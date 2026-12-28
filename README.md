@@ -13,6 +13,7 @@ It NEVER submits orders and does not need a wallet, Lighter API key, or private 
    - `TELEGRAM_CHAT_ID` (Secret)
    - `NVIDIA_API_KEY` (Secret, needed for the two-way AI chat)
    - `NVIDIA_MODEL` (Variable, optional): default `meta/llama-3.3-70b-instruct`
+   - `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` (optional, Secret for the key): any OpenAI-compatible provider. Settings saved from Telegram override these env values.
    - `TELEGRAM_WEBHOOK_SECRET` (Secret, optional): when set, `POST /telegram/webhook` only accepts updates that carry the same `X-Telegram-Bot-Api-Secret-Token` header
    - `ADMIN_KEY` (Secret, recommended): then open `/start?key=...`, `/status?key=...`, `/test-telegram?key=...`
 6. Deploy. Open the Worker URL:
@@ -31,14 +32,27 @@ Do not paste tokens, chat IDs, wallet secrets, or API keys into GitHub or this c
 It needs no `?key=` and only answers messages from `TELEGRAM_CHAT_ID`; all other updates
 are ignored with a fast `200 OK`.
 
-- Plain text messages go to NVIDIA's OpenAI-compatible API
-  (`https://integrate.api.nvidia.com/v1/chat/completions`) with a short Persian assistant
-  system prompt. The last 20 user/assistant messages per chat are kept in the `ZecMonitor`
-  Durable Object storage under `chat:<chatId>`. No new binding or migration is needed.
+- Plain text messages go to the configured OpenAI-compatible provider with a short Persian
+  assistant system prompt. The last 20 user/assistant messages per chat are kept in the
+  `ZecMonitor` Durable Object storage under `chat:<chatId>`. No new binding or migration is
+  needed.
 - Commands: `/start` or `/help` (intro and command list), `/status` (monitor status),
   `/price` (last ZEC price), `/reset` (clear the chat history).
-- If `NVIDIA_API_KEY` is missing or the API call fails, the bot sends a short Persian error
-  message. Long answers are split below Telegram's 4096-character limit.
+- AI provider commands from the owner chat: `/ai` (also `/settings`, `/apikey`) shows the
+  current Base URL, model and masked key, `/setbase <url>` changes the Base URL,
+  `/setkey <key>` (also `/setapi`) saves a key and deletes that message, `/setmodel <model>`
+  changes the model, `/testai` calls the provider once, `/resetai` removes saved settings.
+  So any provider or model can be added or replaced from inside the bot, e.g.
+  `/setbase https://www.freeai.com/api/v1` then `/setkey ...` then `/setmodel deepseek-ai/deepseek-r1`.
+- Provider choice: saved settings in the Durable Object (`aiConfig` key) first, then
+  `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL`, then `NVIDIA_API_KEY` / `NVIDIA_MODEL`, then
+  `https://integrate.api.nvidia.com/v1` with `meta/llama-3.3-70b-instruct`. Saved settings
+  override the env values per field. The request goes to `<baseUrl>/chat/completions` with
+  `Authorization: Bearer <key>`; a trailing `/` is ignored.
+- Keys are shown masked (last 4 characters only) and are never written to chat history or
+  logs. Commands are never saved as chat history. If no key is set or the API call fails,
+  the bot sends a short Persian error message. Long answers are split below Telegram's
+  4096-character limit.
 - HTTP `GET /start` still starts the market monitor; it is separate from the Telegram command.
 
 Register the webhook once after the deploy (replace `<TOKEN>` and `<WORKER_URL>`; keep the
